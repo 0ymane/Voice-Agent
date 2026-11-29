@@ -1,7 +1,7 @@
-pyaudio>=0.2.13
+pyaudio>=0.2.13,<0.3
 rx>=3.2.0
-smithy-aws-core>=0.0.1
+smithy-aws-core[eventstream,json]>=0.1.0,<0.2.0
 pytz
 aws_sdk_bedrock_runtime>=0.1.0,<0.2.0
 streamlit-autorefresh
-boto3          
+boto3>=1.34,<2

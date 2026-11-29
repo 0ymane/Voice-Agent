@@ -4,12 +4,12 @@ import logging
 
 import pyaudio
 
-from my_hotel_voice_agent.BedrockManager.nova_sonic_events import (
+from ..assistant.nova_sonic_events import (
     ASSISTANT_AUDIO_SAMPLE_RATE as SPEAKER_SAMPLE_RATE,
     CALLER_AUDIO_SAMPLE_RATE as MICROPHONE_SAMPLE_RATE,
 )
-from my_hotel_voice_agent.diagnostics import clock  # importing it also configures logging
-from my_hotel_voice_agent.VoiceConversationStreamer.local_loudness_interruption import LocalLoudnessInterruption
+from ..diagnostics import clock
+from .local_loudness_interruption import LocalLoudnessInterruption
 
 logger = logging.getLogger(__name__)
 

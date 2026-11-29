@@ -1,31 +1,39 @@
-import time
-from functools import wraps
 import asyncio
 import logging
+import time
+from functools import wraps
 
 logger = logging.getLogger(__name__)
 
-# comment this line to stop debugging in terminal
-logging.basicConfig(level=logging.DEBUG, format="%(levelname)s  %(message)s")
+DEFAULT_LOG_FORMAT = "%(levelname)s  %(message)s"
 
 
-def clock(methodToRun):
-    asyncFlag = asyncio.iscoroutinefunction(methodToRun)
-    if asyncFlag:
-        @wraps(methodToRun)
-        async def wrapper(*args, **kwargs):
+def setup_logging(level: int = logging.DEBUG, fmt: str = DEFAULT_LOG_FORMAT) -> None:
+    logging.basicConfig(level=level, format=fmt)
+
+
+def clock(method):
+    is_async = asyncio.iscoroutinefunction(method)
+
+    if is_async:
+        @wraps(method)
+        async def async_wrapper(*args, **kwargs):
             start_time = time.perf_counter()
-            result = await methodToRun(*args, **kwargs)
+            result = await method(*args, **kwargs)
             end_time = time.perf_counter()
-            logger.debug(f"[CLOCK] {methodToRun.__name__} async mode: {end_time - start_time:.4f} seconds \n" )
+            logger.debug(
+                f"[CLOCK] {method.__name__} async mode: {end_time - start_time:.4f} seconds"
+            )
             return result
-        return wrapper
-    else:
-        @wraps(methodToRun)
-        def wrapper(*args, **kwargs):
-            start_time = time.perf_counter()
-            result = methodToRun(*args, **kwargs)
-            end_time = time.perf_counter()
-            logger.debug(f"[CLOCK] {methodToRun.__name__} normal mode:  {end_time - start_time:.4f} seconds \n")
-            return result
-        return wrapper
+        return async_wrapper
+
+    @wraps(method)
+    def wrapper(*args, **kwargs):
+        start_time = time.perf_counter()
+        result = method(*args, **kwargs)
+        end_time = time.perf_counter()
+        logger.debug(
+            f"[CLOCK] {method.__name__} normal mode: {end_time - start_time:.4f} seconds"
+        )
+        return result
+    return wrapper

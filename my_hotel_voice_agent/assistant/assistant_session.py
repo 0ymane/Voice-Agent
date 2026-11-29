@@ -19,9 +19,9 @@ try:
 except ImportError:  # older smithy-aws-core releases
     from smithy_aws_core.identity.environment import EnvironmentCredentialsResolver
 
-from my_hotel_voice_agent.BedrockManager import nova_sonic_events as events
-from my_hotel_voice_agent.BedrockManager.assistant_persona import AssistantPersona
-from my_hotel_voice_agent.diagnostics import clock  # importing it also configures logging
+from ..diagnostics import clock
+from . import nova_sonic_events as events
+from .assistant_persona import AssistantPersona
 
 logger = logging.getLogger(__name__)
 

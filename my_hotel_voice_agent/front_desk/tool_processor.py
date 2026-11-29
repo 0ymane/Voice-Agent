@@ -3,7 +3,7 @@ import json
 import logging
 import uuid
 
-from my_hotel_voice_agent.ToolProcessing.front_desk import FrontDesk, ToolRequestError
+from .front_desk import FrontDesk, ToolRequestError
 
 logger = logging.getLogger(__name__)
 

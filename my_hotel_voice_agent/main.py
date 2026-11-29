@@ -3,12 +3,13 @@ import asyncio
 import boto3
 import pyaudio
 
-from my_hotel_voice_agent.BedrockManager.assistant_persona import HOTEL_FRONT_DESK_PERSONA
-from my_hotel_voice_agent.BedrockManager.assistant_session import AssistantSession
-from my_hotel_voice_agent.ToolProcessing.front_desk import FrontDesk
-from my_hotel_voice_agent.ToolProcessing.hotel_books import GuestBook, ReservationBook
-from my_hotel_voice_agent.ToolProcessing.tool_processor import ToolProcessor
-from my_hotel_voice_agent.VoiceConversationStreamer.voice_conversation import VoiceConversation
+from .assistant.assistant_session import AssistantSession
+from .conversation.voice_conversation import VoiceConversation
+from .diagnostics import setup_logging
+from .front_desk.front_desk import FrontDesk
+from .front_desk.hotel_books import GuestBook, ReservationBook
+from .front_desk.hotel_persona import HOTEL_FRONT_DESK_PERSONA
+from .front_desk.tool_processor import ToolProcessor
 
 AWS_REGION = "us-east-1"
 GUESTS_TABLE = "Hotel_Guests"
@@ -16,6 +17,8 @@ RESERVATIONS_TABLE = "Hotel_Reservations"
 
 
 async def main():
+    setup_logging()
+
     dynamodb = boto3.resource("dynamodb", region_name=AWS_REGION)
     guest_book = GuestBook(dynamodb.Table(GUESTS_TABLE))
     reservation_book = ReservationBook(dynamodb.Table(RESERVATIONS_TABLE))
