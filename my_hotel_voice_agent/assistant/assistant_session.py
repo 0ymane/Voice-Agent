@@ -24,6 +24,7 @@ from ..diagnostics import clock
 from ..settings import DEFAULT_MODEL_ID, DEFAULT_REGION, StartupError
 from . import nova_sonic_events as events
 from .assistant_persona import AssistantPersona
+from .conversation_recorder import ConversationRecorder
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,7 @@ class AssistantSession:
         model_id: str = DEFAULT_MODEL_ID,
         region: str = DEFAULT_REGION,
         show_transcript: bool = False,
+        recorder: ConversationRecorder | None = None,
     ):
         self.persona = persona
         self.tool_processor = tool_processor
@@ -78,6 +80,7 @@ class AssistantSession:
         self.model_id = model_id
         self.region = region
         self.show_transcript = show_transcript
+        self.recorder = recorder
 
         self.prompt_name = str(uuid.uuid4())
         self.instructions_content_name = str(uuid.uuid4())
@@ -119,6 +122,10 @@ class AssistantSession:
     def when_session_ends(self, reaction: Callable[[], None]):
         """Say what should happen when the session is lost without us closing it."""
         self._on_session_ended = reaction
+
+    def _record(self, kind: str, **details):
+        if self.recorder is not None:
+            self.recorder.record(kind, **details)
 
     async def __aenter__(self):
         await self.open()
@@ -290,16 +297,21 @@ class AssistantSession:
         text = text_output.get("content", "")
 
         if events.is_interruption_signal(text):
+            self._record("interruption")
             logger.debug("Nova Sonic reported an interruption")
             self._on_caller_interrupted()
             return
 
-        if not self.show_transcript:
-            return
         if self.current_speaker_role == events.ASSISTANT and self.current_content_is_speculative:
-            print(f"Assistant: {text}")
+            speaker = "assistant"
         elif self.current_speaker_role == events.USER:
-            print(f"User: {text}")
+            speaker = "user"
+        else:
+            return
+
+        self._record(speaker, text=text)
+        if self.show_transcript:
+            print(f"{speaker.capitalize()}: {text}")
 
     def _on_assistant_audio(self, audio_output: dict):
         self.assistant_audio_queue.put_nowait(events.assistant_audio_from(audio_output))
@@ -348,6 +360,8 @@ class AssistantSession:
         except Exception:
             logger.exception(f"Tool call {tool_name} failed")
             result = {"error": TOOL_FAILURE_MESSAGE}
+
+        self._record("tool_call", name=tool_name, failed="error" in result)
 
         try:
             await self._deliver_tool_result(tool_use_id, result)

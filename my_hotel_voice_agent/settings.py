@@ -1,10 +1,12 @@
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 DEFAULT_REGION = "us-east-1"
 DEFAULT_MODEL_ID = "amazon.nova-sonic-v1:0"
 DEFAULT_GUESTS_TABLE = "Hotel_Guests"
 DEFAULT_RESERVATIONS_TABLE = "Hotel_Reservations"
+DEFAULT_TRANSCRIPT_DIR = Path("transcripts")
 
 
 class StartupError(RuntimeError):
@@ -22,9 +24,15 @@ class Settings:
     reservations_table: str
     model_id: str
     show_transcript: bool = False
+    save_transcript: bool = False
+    transcript_dir: Path = DEFAULT_TRANSCRIPT_DIR
 
     @classmethod
-    def from_env(cls, show_transcript: bool = False) -> "Settings":
+    def from_env(
+        cls,
+        show_transcript: bool = False,
+        save_transcript: bool = False,
+    ) -> "Settings":
         return cls(
             aws_region=(
                 os.environ.get("AWS_REGION")
@@ -37,4 +45,6 @@ class Settings:
             ),
             model_id=os.environ.get("NOVA_MODEL_ID") or DEFAULT_MODEL_ID,
             show_transcript=show_transcript or _env_flag("SHOW_TRANSCRIPT"),
+            save_transcript=save_transcript or _env_flag("SAVE_TRANSCRIPT"),
+            transcript_dir=Path(os.environ.get("TRANSCRIPT_DIR") or DEFAULT_TRANSCRIPT_DIR),
         )

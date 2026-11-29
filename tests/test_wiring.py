@@ -1,9 +1,11 @@
 import asyncio
 import builtins
 import contextlib
+import logging
 import threading
 import time
 import types
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +18,7 @@ from my_hotel_voice_agent.settings import (
     DEFAULT_MODEL_ID,
     DEFAULT_REGION,
     DEFAULT_RESERVATIONS_TABLE,
+    DEFAULT_TRANSCRIPT_DIR,
     Settings,
     StartupError,
 )
@@ -113,7 +116,7 @@ def test_blank_credentials_are_rejected(monkeypatch):
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
 
-    with pytest.raises(RuntimeError, match="AWS_ACCESS_KEY_ID"):
+    with pytest.raises(StartupError, match="AWS_ACCESS_KEY_ID"):
         check_credentials()
 
 
@@ -125,6 +128,8 @@ def test_empty_environment_variables_use_defaults(monkeypatch):
         "HOTEL_RESERVATIONS_TABLE",
         "NOVA_MODEL_ID",
         "SHOW_TRANSCRIPT",
+        "SAVE_TRANSCRIPT",
+        "TRANSCRIPT_DIR",
     ):
         monkeypatch.setenv(name, "")
 
@@ -143,6 +148,109 @@ def test_show_transcript_can_come_from_the_environment_or_the_cli(monkeypatch):
 
     monkeypatch.setenv("SHOW_TRANSCRIPT", "1")
     assert Settings.from_env().show_transcript is True
+
+
+def test_save_transcript_can_come_from_the_environment_or_the_cli(monkeypatch):
+    monkeypatch.delenv("SAVE_TRANSCRIPT", raising=False)
+    monkeypatch.delenv("TRANSCRIPT_DIR", raising=False)
+    assert Settings.from_env().save_transcript is False
+    assert Settings.from_env(save_transcript=True).save_transcript is True
+    assert Settings.from_env().transcript_dir == DEFAULT_TRANSCRIPT_DIR
+
+    monkeypatch.setenv("SAVE_TRANSCRIPT", "yes")
+    monkeypatch.setenv("TRANSCRIPT_DIR", "call-logs")
+    settings = Settings.from_env()
+
+    assert settings.save_transcript is True
+    assert settings.transcript_dir == Path("call-logs")
+
+
+def test_save_transcript_wires_and_closes_a_recorder(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger=app_main.logger.name)
+    events = []
+
+    class FakeRecorder:
+        def __init__(self, path):
+            self.path = path
+            self.closed = False
+
+        @classmethod
+        def for_new_call(cls, directory):
+            events.append(("created", directory))
+            return cls(directory / "call.jsonl")
+
+        def close(self):
+            self.closed = True
+            events.append(("closed", self))
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            events.append(("session", kwargs.get("recorder")))
+
+        def when_caller_interrupts(self, callback):
+            pass
+
+        def when_session_ends(self, callback):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            pass
+
+    class FakeConversation:
+        def __init__(self, *args):
+            pass
+
+        def register_interruption(self):
+            pass
+
+        def register_session_ended(self):
+            pass
+
+        async def start_conversation(self):
+            pass
+
+    monkeypatch.setattr(app_main, "AssistantSession", FakeSession)
+    monkeypatch.setattr(app_main, "VoiceConversation", FakeConversation)
+    monkeypatch.setattr(app_main, "ConversationRecorder", FakeRecorder)
+    settings = Settings(
+        "us-east-1",
+        "guests",
+        "reservations",
+        "model",
+        save_transcript=True,
+        transcript_dir=tmp_path,
+    )
+
+    asyncio.run(app_main.serve_one_call(object(), object(), object(), settings))
+
+    assert events[0] == ("created", tmp_path)
+    recorder = events[1][1]
+    assert isinstance(recorder, FakeRecorder)
+    assert events[-1] == ("closed", recorder)
+    assert recorder.closed is True
+    assert f"Saving transcript to {tmp_path.resolve() / 'call.jsonl'}" in caplog.text
+
+
+def test_entry_point_reports_startup_errors(monkeypatch):
+    def fail(*args, **kwargs):
+        raise StartupError("missing credentials")
+
+    monkeypatch.setattr(app_main, "main", fail)
+    monkeypatch.setattr(
+        app_main.argparse.ArgumentParser,
+        "parse_args",
+        lambda self: types.SimpleNamespace(
+            show_transcript=False,
+            save_transcript=False,
+            debug=False,
+        ),
+    )
+
+    with pytest.raises(SystemExit, match="Startup failed: missing credentials"):
+        app_main.cli()
 
 
 def test_table_access_is_checked_at_startup(monkeypatch):

@@ -24,6 +24,9 @@ dist/
 # Logs
 *.log
 
+# Call transcripts
+transcripts/
+
 # IDE / OS
 .vscode/
 .idea/

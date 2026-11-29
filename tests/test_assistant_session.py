@@ -50,6 +50,14 @@ class FakeStream:
         return (None, self.receiver)
 
 
+class FakeRecorder:
+    def __init__(self):
+        self.events = []
+
+    def record(self, kind, **details):
+        self.events.append((kind, details))
+
+
 def make_session(stream=None):
     session = AssistantSession(None, None, asyncio.Queue())
     session.prompt_name = "prompt"
@@ -264,6 +272,46 @@ def test_transcript_prints_when_enabled(capsys):
     session._react_to(payload)
 
     assert "User: Alice 1990-01-02" in capsys.readouterr().out
+
+
+def test_recorder_sees_user_assistant_interrupt_and_tool_calls(capsys):
+    session = make_session()
+    recorder = FakeRecorder()
+    session.recorder = recorder
+
+    class FakeProcessor:
+        async def process_tool_async(self, tool_name, tool_use):
+            return {
+                "success": True,
+                "message": "secret guest data",
+                "updatedReservation": {"balanceDue": "240.50"},
+            }
+
+    session.tool_processor = FakeProcessor()
+    session.current_speaker_role = events.USER
+    session._react_to(json.dumps({"event": {"textOutput": {"content": "Alice"}}}).encode())
+
+    signal = json.dumps({"interrupted": True})
+    session._react_to(
+        json.dumps({"event": {"textOutput": {"content": signal}}}).encode("utf-8")
+    )
+
+    session.current_speaker_role = events.ASSISTANT
+    session.current_content_is_speculative = True
+    session._react_to(json.dumps({"event": {"textOutput": {"content": "Hello"}}}).encode())
+
+    asyncio.run(session._carry_out_tool_call({
+        "toolName": "lookup",
+        "toolUseId": "id",
+    }))
+
+    assert recorder.events == [
+        ("user", {"text": "Alice"}),
+        ("interruption", {}),
+        ("assistant", {"text": "Hello"}),
+        ("tool_call", {"name": "lookup", "failed": False}),
+    ]
+    assert "Alice" not in capsys.readouterr().out
 
 
 def test_tool_result_serializes_values_that_are_not_json_native():

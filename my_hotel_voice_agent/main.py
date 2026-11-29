@@ -7,6 +7,7 @@ import pyaudio
 from dotenv import load_dotenv
 
 from .assistant.assistant_session import AssistantSession, check_credentials
+from .assistant.conversation_recorder import ConversationRecorder
 from .conversation.voice_conversation import VoiceConversation
 from .diagnostics import setup_logging
 from .front_desk.front_desk import FrontDesk
@@ -14,6 +15,8 @@ from .front_desk.hotel_books import GUEST_NAME_INDEX, GuestBook, ReservationBook
 from .front_desk.hotel_persona import HOTEL_FRONT_DESK_PERSONA
 from .front_desk.tool_processor import ToolProcessor
 from .settings import Settings, StartupError
+
+logger = logging.getLogger(__name__)
 
 
 def check_tables(*tables, required_index: tuple[str, str] | None = None) -> None:
@@ -50,6 +53,13 @@ async def serve_one_call(
 
     front_desk = FrontDesk(guest_book, reservation_book)
     tool_processor = ToolProcessor(front_desk)
+    recorder = (
+        ConversationRecorder.for_new_call(settings.transcript_dir)
+        if settings.save_transcript
+        else None
+    )
+    if recorder:
+        logger.info("Saving transcript to %s", recorder.path.resolve())
 
     session = AssistantSession(
         HOTEL_FRONT_DESK_PERSONA,
@@ -58,6 +68,7 @@ async def serve_one_call(
         model_id=settings.model_id,
         region=settings.aws_region,
         show_transcript=settings.show_transcript,
+        recorder=recorder,
     )
     conversation = VoiceConversation(
         session, caller_audio_queue, assistant_audio_queue, audio_engine
@@ -65,15 +76,26 @@ async def serve_one_call(
     session.when_caller_interrupts(conversation.register_interruption)
     session.when_session_ends(conversation.register_session_ended)
 
-    async with session:
-        await conversation.start_conversation()
+    try:
+        async with session:
+            await conversation.start_conversation()
+    finally:
+        if recorder:
+            recorder.close()
 
 
-async def main(show_transcript: bool = False, debug: bool = False) -> None:
+async def main(
+    show_transcript: bool = False,
+    save_transcript: bool = False,
+    debug: bool = False,
+) -> None:
     load_dotenv()
     check_credentials()
     setup_logging(level=logging.DEBUG if debug else logging.INFO)
-    settings = Settings.from_env(show_transcript=show_transcript)
+    settings = Settings.from_env(
+        show_transcript=show_transcript,
+        save_transcript=save_transcript,
+    )
 
     dynamodb = boto3.resource("dynamodb", region_name=settings.aws_region)
     guests_table = dynamodb.Table(settings.guests_table)
@@ -95,18 +117,31 @@ async def main(show_transcript: bool = False, debug: bool = False) -> None:
         audio_engine.terminate()
 
 
-if __name__ == "__main__":
+def cli() -> None:
     parser = argparse.ArgumentParser(description="Hotel voice agent")
     parser.add_argument(
         "--show-transcript",
         action="store_true",
         help="print spoken names and dates of birth to the console",
     )
+    parser.add_argument(
+        "--save-transcript",
+        action="store_true",
+        help="write one JSON line per conversation event to a file",
+    )
     parser.add_argument("--debug", action="store_true", help="show debug logs")
     args = parser.parse_args()
     try:
-        asyncio.run(main(show_transcript=args.show_transcript, debug=args.debug))
+        asyncio.run(main(
+            show_transcript=args.show_transcript,
+            save_transcript=args.save_transcript,
+            debug=args.debug,
+        ))
     except KeyboardInterrupt:
         pass
     except StartupError as error:
         raise SystemExit(f"Startup failed: {error}")
+
+
+if __name__ == "__main__":
+    cli()
