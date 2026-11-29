@@ -12,7 +12,7 @@ PAID = "Paid"
 
 MONEY_FIELDS = ("balanceDue",)
 MAX_FAILED_VERIFICATIONS = 3
-ALLOWED_ROOM_TYPES = ("Standard", "King Deluxe", "Suite")
+ALLOWED_ROOM_TYPES = ("Queen Standard", "King Deluxe", "Suite")
 _ROOM_TYPES_BY_LOWERCASE = {room_type.lower(): room_type for room_type in ALLOWED_ROOM_TYPES}
 MAX_SPECIAL_REQUEST_LENGTH = 200
 MAX_SPECIAL_REQUESTS = 10
@@ -267,6 +267,10 @@ class FrontDesk:
         if updated is None:
             reservation = self.reservation_book.find(reservation_id)
             if reservation and reservation.get("guestName") == guest_name:
+                if reservation.get("allowVoiceAgentChanges") is not True:
+                    raise ToolRequestError(
+                        "That reservation can only be changed by a member of staff."
+                    )
                 if reservation.get("status") not in ACTIVE_STAY_STATUSES:
                     raise ToolRequestError("That reservation can't be changed any more.")
                 raise ToolRequestError(

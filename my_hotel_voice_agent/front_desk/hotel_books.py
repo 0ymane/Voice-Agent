@@ -48,8 +48,8 @@ class ReservationBook:
         """Change a reservation that belongs to guest_name.
 
         Returns the updated reservation, or None when the write conditions fail.
-        Ownership, status and request count are checked inside the write itself,
-        so there is no gap between checking and updating.
+        Ownership, voice-agent permission, status and request count are checked
+        inside the write itself, so there is no gap between checking and updating.
         """
         changes, values = [], {":guest_name": guest_name}
         status_values = {f":status{i}": status for i, status in enumerate(allowed_statuses)}
@@ -58,6 +58,8 @@ class ReservationBook:
             "guestName = :guest_name",
             f"#status IN ({', '.join(status_values)})",
         ]
+        conditions.append("allowVoiceAgentChanges = :voice_allowed")
+        values[":voice_allowed"] = True
 
         if new_room_type:
             changes.append("roomType = :room_type")

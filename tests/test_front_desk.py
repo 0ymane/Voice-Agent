@@ -58,6 +58,7 @@ class FakeReservationTable:
         if (
             reservation is None
             or reservation["guestName"] != ExpressionAttributeValues[":guest_name"]
+            or reservation.get("allowVoiceAgentChanges") is not True
             or reservation.get(status_field) not in allowed_statuses
         ):
             raise ClientError(
@@ -97,10 +98,11 @@ def reservation_table():
             "checkInDate": f"{today}-01-01",
             "checkOutDate": f"{today}-01-05",
             "roomNumber": "101",
-            "roomType": "Standard",
+            "roomType": "Queen Standard",
             "paymentStatus": "Due",
             "balanceDue": Decimal("12.50"),
             "specialRequests": [],
+            "allowVoiceAgentChanges": True,
         },
         {
             "reservationId": "RES-2",
@@ -112,6 +114,7 @@ def reservation_table():
             "roomType": "Suite",
             "paymentStatus": "Paid",
             "balanceDue": Decimal("0.00"),
+            "allowVoiceAgentChanges": True,
         },
         {
             "reservationId": "RES-3",
@@ -120,9 +123,10 @@ def reservation_table():
             "checkInDate": f"{today}-02-01",
             "checkOutDate": f"{today}-02-05",
             "roomNumber": "303",
-            "roomType": "Standard",
+            "roomType": "Queen Standard",
             "paymentStatus": "Paid",
             "balanceDue": Decimal("0.00"),
+            "allowVoiceAgentChanges": True,
         },
         {
             "reservationId": "RES-4",
@@ -134,6 +138,20 @@ def reservation_table():
             "roomType": "Suite",
             "paymentStatus": "Refunded",
             "balanceDue": Decimal("0.00"),
+            "allowVoiceAgentChanges": True,
+        },
+        {
+            "reservationId": "RES-5",
+            "guestName": "Alice",
+            "status": "Confirmed",
+            "checkInDate": "2020-04-01",
+            "checkOutDate": "2020-04-05",
+            "roomNumber": "505",
+            "roomType": "Queen Standard",
+            "paymentStatus": "Paid",
+            "balanceDue": Decimal("0.00"),
+            "specialRequests": [],
+            "allowVoiceAgentChanges": False,
         },
     ])
 
@@ -226,7 +244,7 @@ def test_update_rejects_another_guests_reservation(front_desk, reservation_table
     with pytest.raises(ToolRequestError, match="couldn't verify that reservation"):
         front_desk.update_reservation({"reservationId": "RES-3", "newRoomType": "Suite"})
 
-    assert reservation_table.items["RES-3"]["roomType"] == "Standard"
+    assert reservation_table.items["RES-3"]["roomType"] == "Queen Standard"
 
 
 def test_update_changes_room_and_appends_request(front_desk, reservation_table):
@@ -320,13 +338,21 @@ def test_persona_instructions_cover_dates_and_error_codes():
     assert "a date of birth stored in the system" in instructions
 
 
-@pytest.mark.parametrize("requested", ["king deluxe", "King deluxe", "KING DELUXE"])
-def test_room_types_are_canonicalized(front_desk, reservation_table, requested):
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        ("queen standard", "Queen Standard"),
+        ("king deluxe", "King Deluxe"),
+        ("King deluxe", "King Deluxe"),
+        ("KING DELUXE", "King Deluxe"),
+    ],
+)
+def test_room_types_are_canonicalized(front_desk, reservation_table, requested, expected):
     front_desk.check_guest_profile({"guestName": "Alice", "dateOfBirth": "1990-01-02"})
 
     front_desk.update_reservation({"reservationId": "RES-1", "newRoomType": requested})
 
-    assert reservation_table.items["RES-1"]["roomType"] == "King Deluxe"
+    assert reservation_table.items["RES-1"]["roomType"] == expected
 
 
 def test_update_rejects_cancelled_reservations(front_desk):
@@ -334,6 +360,13 @@ def test_update_rejects_cancelled_reservations(front_desk):
 
     with pytest.raises(ToolRequestError, match="can't be changed any more"):
         front_desk.update_reservation({"reservationId": "RES-4", "newRoomType": "Suite"})
+
+
+def test_update_explains_when_staff_must_make_the_change(front_desk):
+    front_desk.check_guest_profile({"guestName": "Alice", "dateOfBirth": "1990-01-02"})
+
+    with pytest.raises(ToolRequestError, match="only be changed by a member of staff"):
+        front_desk.update_reservation({"reservationId": "RES-5", "newRoomType": "Suite"})
 
 
 def test_amend_accepts_any_number_of_statuses(reservation_book, reservation_table):
@@ -348,7 +381,17 @@ def test_amend_accepts_any_number_of_statuses(reservation_book, reservation_tabl
     assert reservation_table.items["RES-1"]["roomType"] == "Suite"
 
 
+def test_amend_refuses_reservations_without_voice_permission(reservation_book):
+    updated = reservation_book.amend(
+        reservation_id="RES-5",
+        guest_name="Alice",
+        new_room_type="Suite",
+    )
+
+    assert updated is None
+
+
 def test_persona_room_types_come_from_the_shared_tuple():
     instructions = HOTEL_FRONT_DESK_PERSONA.instructions
 
-    assert "Standard, King Deluxe or Suite" in instructions
+    assert "Queen Standard, King Deluxe or Suite" in instructions
