@@ -4,15 +4,17 @@ import logging
 
 import pyaudio
 
-from diagnostics import clock  # importing it also configures logging
-from local_interruption_detector import LocalLoudnessInterruption
+from my_hotel_voice_agent.BedrockManager.nova_sonic_events import (
+    ASSISTANT_AUDIO_SAMPLE_RATE as SPEAKER_SAMPLE_RATE,
+    CALLER_AUDIO_SAMPLE_RATE as MICROPHONE_SAMPLE_RATE,
+)
+from my_hotel_voice_agent.diagnostics import clock  # importing it also configures logging
+from my_hotel_voice_agent.VoiceConversationStreamer.local_loudness_interruption import LocalLoudnessInterruption
 
 logger = logging.getLogger(__name__)
 
 
-# --- Audio formats (Nova Sonic) ---------------------------------------------
-MICROPHONE_SAMPLE_RATE = 16000   # what the caller says: 16 kHz, 16-bit, mono PCM
-SPEAKER_SAMPLE_RATE = 24000      # what the assistant says: 24 kHz, 16-bit, mono PCM
+# --- Audio buffers ----------------------------------------------------------
 FRAMES_PER_BUFFER = 1024
 BYTES_PER_FRAME = 2              # 16-bit mono
 SPEAKER_SLICE_SIZE = FRAMES_PER_BUFFER * BYTES_PER_FRAME
@@ -32,12 +34,13 @@ class VoiceConversation:
     """A live voice conversation between a caller and the assistant.
 
     VoiceConversation owns the conversation state. It does NOT decide whether
-    the caller interrupted: Nova Sonic does, and reports it as an interruption
-    event, which the assistant event handler turns into register_interruption().
+    the caller interrupted: Nova Sonic does, and the assistant session reports it
+    by calling register_interruption().
 
     Flow:
-        Microphone -> caller_audio_queue -> caller audio sender -> Nova Sonic
-        Nova Sonic interruption event -> register_interruption() -> fall_silent()
+        Microphone -> caller_audio_queue -> caller audio sender -> assistant session
+        Assistant session reports interruption -> register_interruption() -> fall_silent()
+        Assistant session reports it was lost -> register_session_ended() -> conversation ends
 
     Ubiquitous language:
       - caller:              the person talking into the microphone
@@ -71,6 +74,7 @@ class VoiceConversation:
         self.is_listening = False
         self.is_speaking = False
         self.caller_interrupted = False
+        self.session_ended = asyncio.Event()
 
         self.event_loop = None            # set when the conversation starts
         self.microphone = None
@@ -92,13 +96,15 @@ class VoiceConversation:
         print("Conversation started. Speak into your microphone...")
         print("Press Enter to end the conversation...")
 
-        await self.announce_caller_audio_start()
-        self.start_listening_to_caller()
-        self.start_caller_audio_sender()
-        self.start_assistant_response_playback_worker()
+        try:
+            await self.announce_caller_audio_start()
+            self.start_listening_to_caller()
+            self.start_caller_audio_sender()
+            self.start_assistant_response_playback_worker()
 
-        await self.wait_for_caller_to_hang_up()
-        await self.end_conversation()
+            await self.wait_for_caller_to_hang_up()
+        finally:
+            await self.end_conversation()
 
     async def end_conversation(self):
         self.is_conversation_active = False
@@ -112,11 +118,22 @@ class VoiceConversation:
         self.release_audio_devices()
 
     async def wait_for_caller_to_hang_up(self):
-        await asyncio.get_running_loop().run_in_executor(None, input)
+        """Wait until the caller presses Enter, or the assistant session is lost."""
+        hang_up = asyncio.ensure_future(
+            asyncio.get_running_loop().run_in_executor(None, input)
+        )
+        session_lost = asyncio.create_task(self.session_ended.wait())
+
+        await asyncio.wait({hang_up, session_lost}, return_when=asyncio.FIRST_COMPLETED)
+        session_lost.cancel()
+
+    def register_session_ended(self):
+        """Called when the assistant session was lost without us closing it."""
+        self.session_ended.set()
 
     @clock
     async def announce_caller_audio_start(self):
-        await self.assistant_session.send_audio_content_start_event()
+        await self.assistant_session.start_hearing_caller()
 
     # ------------------------------------------------------------------
     # Listening to the caller (microphone -> caller audio queue)
@@ -154,11 +171,11 @@ class VoiceConversation:
         return (None, pyaudio.paContinue)  # paContinue keeps the microphone streaming
 
     # ------------------------------------------------------------------
-    # Sending caller audio (caller audio queue -> Nova Sonic)
+    # Sending caller audio (caller audio queue -> assistant session)
     # ------------------------------------------------------------------
 
     def start_caller_audio_sender(self):
-        """Start the background worker that sends caller audio to Nova Sonic."""
+        """Start the background worker that sends caller audio to the assistant."""
         self.caller_audio_sender_worker = asyncio.create_task(self.send_caller_audio())
 
     async def stop_caller_audio_sender(self):
@@ -167,7 +184,7 @@ class VoiceConversation:
         self.caller_audio_sender_worker = None
 
     async def send_caller_audio(self):
-        """Send every buffer of caller audio to Nova Sonic until the conversation ends."""
+        """Send every buffer of caller audio to the assistant until the conversation ends."""
         while self.is_conversation_active:
             caller_audio = await self.caller_audio_queue.get()
 
@@ -179,8 +196,7 @@ class VoiceConversation:
                 if caller_seems_to_interrupt:
                     self.register_interruption()
 
-            # Replace with your real "send audio to Nova Sonic" call.
-            await self.assistant_session.send_audio_chunk(caller_audio)
+            await self.assistant_session.hear(caller_audio)
 
     # ------------------------------------------------------------------
     # Speaking to the caller (assistant audio queue -> speaker)
@@ -214,10 +230,8 @@ class VoiceConversation:
                 self.assistant_audio_queue.get(), timeout=ASSISTANT_AUDIO_WAIT_SECONDS
             )
         except asyncio.TimeoutError:
-            logger.debug("The assistant has nothing to say right now")
             return b""
 
-        logger.debug(f"The assistant sent {len(assistant_audio)} bytes of audio")
         return assistant_audio
 
     @clock
@@ -285,7 +299,8 @@ class VoiceConversation:
             except asyncio.QueueEmpty:
                 break
 
-        logger.debug(f"Discarded {discarded} pending assistant audio buffers")
+        if discarded:
+            logger.debug(f"Discarded {discarded} pending assistant audio buffers")
 
     # ------------------------------------------------------------------
     # Cleanup
@@ -295,8 +310,11 @@ class VoiceConversation:
         """Stop and close this conversation's streams. The audio engine stays alive."""
         for device in (self.microphone, self.speaker):
             if device is not None:
-                device.stop_stream()
-                device.close()
+                try:
+                    device.stop_stream()
+                    device.close()
+                except OSError:
+                    logger.debug("Audio device was already closed", exc_info=True)
 
         self.microphone = None
         self.speaker = None

@@ -13,9 +13,9 @@ PAID = "Paid"
 MONEY_FIELDS = ("balanceDue",)
 MAX_FAILED_VERIFICATIONS = 3
 
-GUEST_PROFILE_FIELDS = (
-    "guestName", "loyaltyTier", "phoneNumber", "email",
-    "preferredLanguage", "preferredBedType", "preferredView",
+# The assistant only gets what it needs. Never the date of birth, phone number or email.
+GUEST_PREFERENCE_FIELDS = (
+    "loyaltyTier", "preferredLanguage", "preferredBedType", "preferredView",
 )
 
 
@@ -160,16 +160,15 @@ class FrontDesk:
     # -- services ------------------------------------------------------
 
     def check_guest_profile(self, request: dict) -> dict:
-        """Verify the guest by name and date of birth, then share their profile."""
+        """Verify the guest by name and date of birth. Share only what the assistant needs."""
         guest_name = required(request, "guestName")
         date_of_birth = required(request, "dateOfBirth")
 
         guest = self.verify_guest(guest_name, date_of_birth)
         self.verified_guest_name = guest.get("guestName", guest_name)
 
-        profile = {field: guest.get(field) for field in GUEST_PROFILE_FIELDS}
-        profile["vipFlag"] = bool(guest.get("vipFlag", False))
-        return {"found": True, **profile}
+        preferences = {field: guest.get(field) for field in GUEST_PREFERENCE_FIELDS}
+        return {"verified": True, **preferences, "vipFlag": bool(guest.get("vipFlag", False))}
 
     def check_reservation_status(self, request: dict) -> dict:
         """The verified guest's next stay, and optionally their past stays."""
