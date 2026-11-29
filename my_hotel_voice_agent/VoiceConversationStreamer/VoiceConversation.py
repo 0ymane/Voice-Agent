@@ -5,7 +5,7 @@ import logging
 import pyaudio
 
 from diagnostics import clock  # importing it also configures logging
-from local_interruption_detector import LocalLoudnessInterruptionHeuristic
+from local_interruption_detector import LocalLoudnessInterruption
 
 logger = logging.getLogger(__name__)
 
