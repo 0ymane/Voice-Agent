@@ -1,14 +1,11 @@
 import argparse
 import datetime
-import sys
+import time
 from decimal import Decimal
-from pathlib import Path
 
 import boto3
 from botocore.exceptions import ClientError
 from dotenv import load_dotenv
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from my_hotel_voice_agent.front_desk.hotel_books import GUEST_NAME_INDEX
 from my_hotel_voice_agent.settings import Settings
@@ -23,6 +20,17 @@ def delete_table(dynamodb, name: str) -> None:
             raise
     table.wait_until_not_exists()
     print(f"Deleted {name}")
+
+
+def wait_for_index(table, index_name: str, timeout_seconds: int = 120) -> None:
+    deadline = time.time() + timeout_seconds
+    while time.time() < deadline:
+        table.reload()
+        status = {i["IndexName"]: i["IndexStatus"] for i in (table.global_secondary_indexes or [])}
+        if status.get(index_name) == "ACTIVE":
+            return
+        time.sleep(2)
+    raise SystemExit(f"Index {index_name!r} did not become active in time.")
 
 
 def create_tables(dynamodb, settings: Settings) -> None:
@@ -50,6 +58,7 @@ def create_tables(dynamodb, settings: Settings) -> None:
         }],
     )
     reservations.wait_until_exists()
+    wait_for_index(reservations, GUEST_NAME_INDEX)
     print(f"Ready: {settings.reservations_table}")
 
 
@@ -61,6 +70,13 @@ def ensure_tables(dynamodb, settings: Settings) -> None:
             if error.response["Error"]["Code"] == "ResourceNotFoundException":
                 raise SystemExit(f"Table {name!r} does not exist. Run with --reset to create it.")
             raise
+
+    reservations = dynamodb.Table(settings.reservations_table)
+    index_names = [i["IndexName"] for i in (reservations.global_secondary_indexes or [])]
+    if GUEST_NAME_INDEX not in index_names:
+        raise SystemExit(
+            f"{settings.reservations_table!r} has no {GUEST_NAME_INDEX!r}. Run with --reset."
+        )
 
 
 def seed_guests(dynamodb, settings: Settings) -> None:
@@ -156,6 +172,8 @@ def main() -> None:
     dynamodb = boto3.resource("dynamodb", region_name=settings.aws_region)
 
     if args.reset:
+        print(f"Region: {settings.aws_region}")
+        print(f"Tables to delete and recreate: {settings.guests_table}, {settings.reservations_table}")
         answer = input("Type RESET to delete and recreate both tables: ")
         if answer.strip() != "RESET":
             raise SystemExit("Reset cancelled; no tables were changed.")
@@ -168,6 +186,7 @@ def main() -> None:
     seed_guests(dynamodb, settings)
     seed_reservations(dynamodb, settings)
     print("Setup complete.")
+    print("Test callers: Anna Smith, born 5 June 1991; Mark Johnson, born 21 January 1985.")
 
 
 if __name__ == "__main__":
