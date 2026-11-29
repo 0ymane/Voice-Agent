@@ -12,10 +12,15 @@ dependencies = [
     "aws-sdk-bedrock-runtime>=0.1.0,<0.2.0",
     "smithy-aws-core[eventstream,json]>=0.1.0,<0.2.0",
     "pyaudio>=0.2.13,<0.3",
+    "python-dotenv>=1.0,<2",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]
+viewer = ["streamlit", "streamlit-autorefresh"]
+
+[tool.setuptools.packages.find]
+include = ["my_hotel_voice_agent*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -15,17 +15,20 @@ UPDATE_RESERVATION_TOOL = "updatereservationtool"
 
 def read_request(tool_content: dict) -> dict:
     """Tool arguments arrive either as a dict or as a JSON string."""
+    if not isinstance(tool_content, dict):
+        return {}
     content = tool_content.get("content", {})
     if isinstance(content, str):
         try:
-            return json.loads(content)
+            content = json.loads(content)
         except json.JSONDecodeError:
             return {}
-    return content
+    return content if isinstance(content, dict) else {}
 
 
 class ToolProcessor:
     def __init__(self, front_desk: FrontDesk):
+        self._one_at_a_time = asyncio.Lock()
         self.front_desk_services = {
             CHECK_GUEST_PROFILE_TOOL: front_desk.check_guest_profile,
             CHECK_RESERVATION_STATUS_TOOL: front_desk.check_reservation_status,
@@ -42,8 +45,9 @@ class ToolProcessor:
         logger.debug(f"Processing tool: {tool_name}")
 
         try:
-            # boto3 blocks, so keep it off the event loop
-            return await asyncio.to_thread(service, request)
+            # Serialize calls: tools share one FrontDesk and one set of boto3 Tables
+            async with self._one_at_a_time:
+                return await asyncio.to_thread(service, request)
         except ToolRequestError as error:
             return {"error": str(error)}
         except Exception:

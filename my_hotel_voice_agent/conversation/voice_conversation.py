@@ -1,6 +1,8 @@
 import asyncio
 import contextlib
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pyaudio
 
@@ -74,11 +76,12 @@ class VoiceConversation:
         self.is_listening = False
         self.is_speaking = False
         self.caller_interrupted = False
-        self.session_ended = asyncio.Event()
+        self.conversation_over = asyncio.Event()
 
         self.event_loop = None            # set when the conversation starts
         self.microphone = None
         self.speaker = None
+        self.speaker_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="speaker")
         self.assistant_response_playback_worker = None
         self.caller_audio_sender_worker = None
 
@@ -119,17 +122,28 @@ class VoiceConversation:
 
     async def wait_for_caller_to_hang_up(self):
         """Wait until the caller presses Enter, or the assistant session is lost."""
-        hang_up = asyncio.ensure_future(
-            asyncio.get_running_loop().run_in_executor(None, input)
-        )
-        session_lost = asyncio.create_task(self.session_ended.wait())
+        loop = asyncio.get_running_loop()
 
-        await asyncio.wait({hang_up, session_lost}, return_when=asyncio.FIRST_COMPLETED)
-        session_lost.cancel()
+        def end_from_input_thread():
+            try:
+                loop.call_soon_threadsafe(self.conversation_over.set)
+            except RuntimeError:
+                pass
+
+        def wait_for_enter():
+            try:
+                input()
+            except EOFError:
+                logger.info("Standard input is closed; ending the conversation")
+            end_from_input_thread()
+
+        threading.Thread(target=wait_for_enter, daemon=True).start()
+        await self.conversation_over.wait()
 
     def register_session_ended(self):
         """Called when the assistant session was lost without us closing it."""
-        self.session_ended.set()
+        print("The connection to the assistant was lost.")
+        self.conversation_over.set()
 
     @clock
     async def announce_caller_audio_start(self):
@@ -263,8 +277,8 @@ class VoiceConversation:
                     self.handle_caller_interruption()
                     return
                 audio_slice = assistant_audio[start:start + SPEAKER_SLICE_SIZE]
-                # speaker.write blocks, so run it in a thread to keep the event loop free
-                await loop.run_in_executor(None, speaker.write, audio_slice)
+                # speaker.write blocks, so run it on its own thread to keep the event loop free
+                await loop.run_in_executor(self.speaker_thread, speaker.write, audio_slice)
         finally:
             self.is_speaking = False
 
@@ -308,6 +322,7 @@ class VoiceConversation:
 
     def release_audio_devices(self):
         """Stop and close this conversation's streams. The audio engine stays alive."""
+        self.speaker_thread.shutdown(wait=True)
         for device in (self.microphone, self.speaker):
             if device is not None:
                 try:

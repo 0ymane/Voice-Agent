@@ -4,8 +4,10 @@ from decimal import Decimal
 import pytest
 from botocore.exceptions import ClientError
 
-from my_hotel_voice_agent.front_desk.front_desk import FrontDesk, ToolRequestError
+from my_hotel_voice_agent.front_desk.front_desk import FrontDesk, ToolRequestError, as_flag
 from my_hotel_voice_agent.front_desk.hotel_books import GuestBook, ReservationBook
+from my_hotel_voice_agent.front_desk.hotel_persona import HOTEL_FRONT_DESK_PERSONA
+from my_hotel_voice_agent.front_desk.tool_processor import ToolProcessor
 
 
 class FakeGuestTable:
@@ -21,10 +23,18 @@ class FakeReservationTable:
         self.items = {item["reservationId"]: item for item in reservations}
         self.query_count = 0
 
+    def get_item(self, Key):
+        return {"Item": self.items.get(Key["reservationId"])}
+
     def query(self, IndexName, KeyConditionExpression, ExclusiveStartKey=None):
         assert IndexName == "guest-name-index"
         self.query_count += 1
-        guest_name = KeyConditionExpression[1]
+        if isinstance(KeyConditionExpression, tuple):
+            key_name, guest_name = KeyConditionExpression
+        else:
+            key, guest_name = KeyConditionExpression.get_expression()["values"]
+            key_name = key.name
+        assert key_name == "guestName"
         matches = [
             item.copy()
             for item in self.items.values()
@@ -37,9 +47,28 @@ class FakeReservationTable:
             }
         return {"Items": matches[1:] if ExclusiveStartKey else matches}
 
-    def update_item(self, Key, UpdateExpression, ConditionExpression, ExpressionAttributeValues, ReturnValues):
+    def update_item(self, Key, UpdateExpression, ConditionExpression, ExpressionAttributeValues, ExpressionAttributeNames, ReturnValues):
         reservation = self.items.get(Key["reservationId"])
-        if reservation is None or reservation["guestName"] != ExpressionAttributeValues[":guest_name"]:
+        status_field = ExpressionAttributeNames["#status"]
+        allowed_statuses = {
+            value
+            for name, value in ExpressionAttributeValues.items()
+            if name.startswith(":status")
+        }
+        if (
+            reservation is None
+            or reservation["guestName"] != ExpressionAttributeValues[":guest_name"]
+            or reservation.get(status_field) not in allowed_statuses
+        ):
+            raise ClientError(
+                {"Error": {"Code": "ConditionalCheckFailedException", "Message": "denied"}},
+                "UpdateItem",
+            )
+        if (
+            "size(specialRequests)" in ConditionExpression
+            and len(reservation.get("specialRequests", []))
+            >= ExpressionAttributeValues[":max_requests"]
+        ):
             raise ClientError(
                 {"Error": {"Code": "ConditionalCheckFailedException", "Message": "denied"}},
                 "UpdateItem",
@@ -93,6 +122,17 @@ def reservation_table():
             "roomNumber": "303",
             "roomType": "Standard",
             "paymentStatus": "Paid",
+            "balanceDue": Decimal("0.00"),
+        },
+        {
+            "reservationId": "RES-4",
+            "guestName": "Alice",
+            "status": "Cancelled",
+            "checkInDate": f"{today}-03-01",
+            "checkOutDate": f"{today}-03-05",
+            "roomNumber": "404",
+            "roomType": "Suite",
+            "paymentStatus": "Refunded",
             "balanceDue": Decimal("0.00"),
         },
     ])
@@ -201,3 +241,114 @@ def test_update_changes_room_and_appends_request(front_desk, reservation_table):
     assert result["success"] is True
     assert reservation_table.items["RES-1"]["roomType"] == "King Deluxe"
     assert reservation_table.items["RES-1"]["specialRequests"] == ["Feather-free pillows"]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("false", False), (" false ", False), ("true", True), ("YES", True), ("1", True), (1, True)],
+)
+def test_as_flag_accepts_string_booleans(value, expected):
+    assert as_flag(value) is expected
+
+
+def test_string_false_does_not_include_past_stays(front_desk):
+    front_desk.check_guest_profile({"guestName": "Alice", "dateOfBirth": "1990-01-02"})
+
+    result = front_desk.check_reservation_status({"includePastStays": "false"})
+
+    assert result["pastStays"] == []
+
+
+def test_readable_drops_internal_fields(front_desk):
+    front_desk.check_guest_profile({"guestName": "Alice", "dateOfBirth": "1990-01-02"})
+
+    result = front_desk.check_reservation_status({})
+
+    assert "guestName" not in result["upcomingReservation"]
+    assert result["upcomingReservation"]["roomNumber"] == "101"
+
+
+def test_update_rejects_unavailable_room_types(front_desk):
+    front_desk.check_guest_profile({"guestName": "Alice", "dateOfBirth": "1990-01-02"})
+
+    with pytest.raises(ToolRequestError, match="isn't available"):
+        front_desk.update_reservation({"reservationId": "RES-1", "newRoomType": "Presidential Suite"})
+
+
+def test_update_rejects_long_special_requests(front_desk):
+    front_desk.check_guest_profile({"guestName": "Alice", "dateOfBirth": "1990-01-02"})
+
+    with pytest.raises(ToolRequestError, match="under 200 characters"):
+        front_desk.update_reservation({
+            "reservationId": "RES-1",
+            "newSpecialRequest": "x" * 201,
+        })
+
+
+def test_update_rejects_checked_out_reservations(front_desk):
+    front_desk.check_guest_profile({"guestName": "Alice", "dateOfBirth": "1990-01-02"})
+
+    with pytest.raises(ToolRequestError, match="can't be changed any more"):
+        front_desk.update_reservation({"reservationId": "RES-2", "newRoomType": "Suite"})
+
+
+def test_update_rejects_a_full_special_request_list(front_desk, reservation_table):
+    front_desk.check_guest_profile({"guestName": "Alice", "dateOfBirth": "1990-01-02"})
+    reservation_table.items["RES-1"]["specialRequests"] = [f"note {i}" for i in range(10)]
+
+    with pytest.raises(ToolRequestError, match="maximum number of special requests"):
+        front_desk.update_reservation({
+            "reservationId": "RES-1",
+            "newSpecialRequest": "One more note",
+        })
+
+
+def test_every_persona_tool_has_a_handler():
+    guest_book = GuestBook(FakeGuestTable({}))
+    reservation_book = ReservationBook(FakeReservationTable([]))
+    processor = ToolProcessor(FrontDesk(guest_book, reservation_book))
+
+    for spec in HOTEL_FRONT_DESK_PERSONA.tools:
+        assert spec["toolSpec"]["name"].lower() in processor.front_desk_services
+
+
+def test_persona_instructions_cover_dates_and_error_codes():
+    instructions = HOTEL_FRONT_DESK_PERSONA.instructions
+
+    assert "4 March 1990" in instructions
+    assert "Never read out error reference codes." in instructions
+    assert "a date of birth stored in the system" in instructions
+
+
+@pytest.mark.parametrize("requested", ["king deluxe", "King deluxe", "KING DELUXE"])
+def test_room_types_are_canonicalized(front_desk, reservation_table, requested):
+    front_desk.check_guest_profile({"guestName": "Alice", "dateOfBirth": "1990-01-02"})
+
+    front_desk.update_reservation({"reservationId": "RES-1", "newRoomType": requested})
+
+    assert reservation_table.items["RES-1"]["roomType"] == "King Deluxe"
+
+
+def test_update_rejects_cancelled_reservations(front_desk):
+    front_desk.check_guest_profile({"guestName": "Alice", "dateOfBirth": "1990-01-02"})
+
+    with pytest.raises(ToolRequestError, match="can't be changed any more"):
+        front_desk.update_reservation({"reservationId": "RES-4", "newRoomType": "Suite"})
+
+
+def test_amend_accepts_any_number_of_statuses(reservation_book, reservation_table):
+    updated = reservation_book.amend(
+        reservation_id="RES-1",
+        guest_name="Alice",
+        new_room_type="Suite",
+        allowed_statuses=("Confirmed",),
+    )
+
+    assert updated is not None
+    assert reservation_table.items["RES-1"]["roomType"] == "Suite"
+
+
+def test_persona_room_types_come_from_the_shared_tuple():
+    instructions = HOTEL_FRONT_DESK_PERSONA.instructions
+
+    assert "Standard, King Deluxe or Suite" in instructions

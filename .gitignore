@@ -20,8 +20,6 @@ dist/
 
 # Environment & secrets
 .env
-.env.*
-!.env.example
 
 # Logs
 *.log

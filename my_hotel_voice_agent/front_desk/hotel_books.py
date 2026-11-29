@@ -33,20 +33,31 @@ class ReservationBook:
                 return reservations
             query["ExclusiveStartKey"] = last_evaluated_key
 
+    def find(self, reservation_id: str) -> dict | None:
+        return self.table.get_item(Key={"reservationId": reservation_id}).get("Item")
+
     def amend(
         self,
         reservation_id: str,
         guest_name: str,
         new_room_type: str | None = None,
         new_special_request: str | None = None,
+        allowed_statuses: tuple[str, ...] = ("Confirmed", "CheckedIn"),
+        max_special_requests: int = 10,
     ) -> dict | None:
         """Change a reservation that belongs to guest_name.
 
-        Returns the updated reservation, or None when no such reservation exists
-        for that guest. Ownership is checked inside the write itself, so there is
-        no gap between checking and updating.
+        Returns the updated reservation, or None when the write conditions fail.
+        Ownership, status and request count are checked inside the write itself,
+        so there is no gap between checking and updating.
         """
         changes, values = [], {":guest_name": guest_name}
+        status_values = {f":status{i}": status for i, status in enumerate(allowed_statuses)}
+        values.update(status_values)
+        conditions = [
+            "guestName = :guest_name",
+            f"#status IN ({', '.join(status_values)})",
+        ]
 
         if new_room_type:
             changes.append("roomType = :room_type")
@@ -59,6 +70,11 @@ class ReservationBook:
             )
             values[":special_request"] = [new_special_request]
             values[":no_requests"] = []
+            conditions.append(
+                "(attribute_not_exists(specialRequests) OR "
+                "size(specialRequests) < :max_requests)"
+            )
+            values[":max_requests"] = max_special_requests
 
         if not changes:
             raise ValueError("amend needs at least one change")
@@ -67,8 +83,8 @@ class ReservationBook:
             response = self.table.update_item(
                 Key={"reservationId": reservation_id},
                 UpdateExpression="SET " + ", ".join(changes),
-                # Fails when the reservation is missing OR belongs to someone else
-                ConditionExpression="guestName = :guest_name",
+                ConditionExpression=" AND ".join(conditions),
+                ExpressionAttributeNames={"#status": "status"},
                 ExpressionAttributeValues=values,
                 ReturnValues="ALL_NEW",
             )

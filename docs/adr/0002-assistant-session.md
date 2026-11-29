@@ -38,6 +38,9 @@ The replacement makes these choices:
 - **Interruptions as a callback:** `when_caller_interrupts()` is wired in `main.py` to `VoiceConversation.register_interruption()`, so the conversation reacts to state rather than polling a flag. There is a single interruption path; the duplicate `assistant_event_handler.py` was deleted.
 - **Concurrent tools:** `toolUse` is stored by `contentId` and matched with its `contentEnd`; tasks live in a set with a done callback that logs crashes.
 - **Pure timing:** `diagnostics.clock` is a decorator with no import side effects. `main.py` calls `setup_logging()` explicitly at startup, so importing the package does not reconfigure logging in tests or embedding code.
+- **Single configuration:** `settings.py` holds region, model id and table names, read from the environment with defaults; empty strings fall back to defaults just like missing variables. `main.py` calls `load_dotenv()` before reading them.
+- **Credentials at the source:** `check_credentials()` lives beside the resolver in `assistant_session.py` and runs in `AssistantSession.open()`. It rejects blank keys and mentions `AWS_SESSION_TOKEN`, which the resolver reads but does not require. The check stays next to the resolver so changing resolvers does not leave a stale check in `main.py`.
+- **Wiring before opening:** `main.py` constructs the session and conversation, registers both callbacks, and only then enters `async with session`. A stream that fails immediately can therefore notify the conversation.
 - **Pinned SDK:** `pyproject.toml` constrains `aws-sdk-bedrock-runtime` and `smithy-aws-core`, because the `EnvironmentCredentialsResolver` import path has moved between releases.
 
 ## Consequences
