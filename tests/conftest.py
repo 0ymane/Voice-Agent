@@ -28,19 +28,24 @@ class FakeChunk:
         self.value = value
 
 
+STUBBED_MODULES: set[str] = set()
+
+
 def _stub(name, **attributes):
     if name in sys.modules:
         return
     try:
         importlib.import_module(name)
         return
-    except Exception:
-        pass
+    except ModuleNotFoundError as error:
+        if error.name != name and error.name not in STUBBED_MODULES:
+            raise
     module = types.ModuleType(name)
     module.__path__ = []
     for key, value in attributes.items():
         setattr(module, key, value)
     sys.modules[name] = module
+    STUBBED_MODULES.add(name)
 
 
 _stub("boto3")

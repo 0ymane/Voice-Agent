@@ -12,10 +12,18 @@ PAID = "Paid"
 
 MONEY_FIELDS = ("balanceDue",)
 MAX_FAILED_VERIFICATIONS = 3
+ALLOWED_ROOM_TYPES = ("Standard", "King Deluxe", "Suite")
+_ROOM_TYPES_BY_LOWERCASE = {room_type.lower(): room_type for room_type in ALLOWED_ROOM_TYPES}
+MAX_SPECIAL_REQUEST_LENGTH = 200
+MAX_SPECIAL_REQUESTS = 10
 
 # The assistant only gets what it needs. Never the date of birth, phone number or email.
 GUEST_PREFERENCE_FIELDS = (
     "loyaltyTier", "preferredLanguage", "preferredBedType", "preferredView",
+)
+RESERVATION_FIELDS = (
+    "reservationId", "roomNumber", "roomType", "checkInDate", "checkOutDate",
+    "status", "paymentStatus", "balanceDue", "specialRequests",
 )
 
 
@@ -32,6 +40,12 @@ def parse_date(text) -> date | None:
         return date.fromisoformat(text)
     except (TypeError, ValueError):
         return None
+
+
+def as_flag(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "yes", "1")
+    return bool(value)
 
 
 def is_upcoming_stay(reservation: dict, today: date) -> bool:
@@ -51,13 +65,26 @@ def is_past_stay(reservation: dict) -> bool:
     return reservation.get("status") in PAST_STAY_STATUSES
 
 
+def is_stale_confirmed_stay(reservation: dict, today: date) -> bool:
+    check_out = parse_date(reservation.get("checkOutDate"))
+    return (
+        reservation.get("status") in ACTIVE_STAY_STATUSES
+        and check_out is not None
+        and check_out < today
+    )
+
+
 def is_paid(reservation: dict) -> bool:
     return reservation.get("paymentStatus") == PAID
 
 
 def readable(record: dict) -> dict:
-    """DynamoDB returns numbers as Decimal. Money becomes exact text, other numbers stay numbers."""
-    return {field: readable_value(field, value) for field, value in record.items()}
+    """Return only guest-safe fields; DynamoDB Decimals become exact text where needed."""
+    return {
+        field: readable_value(field, record[field])
+        for field in RESERVATION_FIELDS
+        if field in record
+    }
 
 
 def readable_value(field: str, value):
@@ -173,13 +200,19 @@ class FrontDesk:
     def check_reservation_status(self, request: dict) -> dict:
         """The verified guest's next stay, and optionally their past stays."""
         guest_name = self.verified_guest()
-        include_past_stays = request.get("includePastStays", False)
+        include_past_stays = as_flag(request.get("includePastStays", False))
 
         reservations = [readable(r) for r in self.reservation_book.reservations_of(guest_name)]
         if not reservations:
             return {"found": False, "message": "No reservations found for this guest."}
 
         today = date.today()
+        for reservation in reservations:
+            if is_stale_confirmed_stay(reservation, today):
+                logger.warning(
+                    f"Reservation {reservation.get('reservationId')} is still "
+                    f"{reservation.get('status')} but checked out on {reservation.get('checkOutDate')}"
+                )
         upcoming = sorted(
             (r for r in reservations if is_upcoming_stay(r, today)),
             key=lambda r: parse_date(r.get("checkInDate")) or date.max,
@@ -211,19 +244,43 @@ class FrontDesk:
             raise ToolRequestError(
                 "Nothing to update. Provide newRoomType and/or newSpecialRequest."
             )
+        if new_room_type is not None:
+            canonical_room_type = _ROOM_TYPES_BY_LOWERCASE.get(new_room_type.lower())
+            if canonical_room_type is None:
+                raise ToolRequestError(
+                    "That room type isn't available. I can note it as a request instead."
+                )
+            new_room_type = canonical_room_type
+        if new_special_request is not None and len(new_special_request) > MAX_SPECIAL_REQUEST_LENGTH:
+            raise ToolRequestError(
+                f"Please keep special requests under {MAX_SPECIAL_REQUEST_LENGTH} characters."
+            )
 
         updated = self.reservation_book.amend(
             reservation_id=reservation_id,
             guest_name=guest_name,
             new_room_type=new_room_type,
             new_special_request=new_special_request,
+            allowed_statuses=ACTIVE_STAY_STATUSES,
+            max_special_requests=MAX_SPECIAL_REQUESTS,
         )
         if updated is None:
-            # Not found and not yours are deliberately indistinguishable
+            reservation = self.reservation_book.find(reservation_id)
+            if reservation and reservation.get("guestName") == guest_name:
+                if reservation.get("status") not in ACTIVE_STAY_STATUSES:
+                    raise ToolRequestError("That reservation can't be changed any more.")
+                raise ToolRequestError(
+                    "That reservation already has the maximum number of special requests."
+                )
             raise ToolRequestError("I couldn't verify that reservation.")
 
+        updated_readable = readable(updated)
         return {
             "success": True,
-            "message": announce_reservation_update(reservation_id, new_room_type, new_special_request),
-            "updatedReservation": readable(updated),
+            "message": announce_reservation_update(
+                reservation_id,
+                updated_readable.get("roomType") if new_room_type else None,
+                new_special_request,
+            ),
+            "updatedReservation": updated_readable,
         }

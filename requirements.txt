@@ -1,4 +1,5 @@
 pyaudio>=0.2.13,<0.3
+python-dotenv>=1.0,<2
 rx>=3.2.0
 smithy-aws-core[eventstream,json]>=0.1.0,<0.2.0
 pytz

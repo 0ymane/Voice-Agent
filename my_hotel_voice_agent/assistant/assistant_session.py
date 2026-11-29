@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import uuid
 from typing import Callable
 
@@ -20,16 +21,27 @@ except ImportError:  # older smithy-aws-core releases
     from smithy_aws_core.identity.environment import EnvironmentCredentialsResolver
 
 from ..diagnostics import clock
+from ..settings import DEFAULT_MODEL_ID, DEFAULT_REGION, StartupError
 from . import nova_sonic_events as events
 from .assistant_persona import AssistantPersona
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL_ID = "amazon.nova-sonic-v1:0"
-DEFAULT_REGION = "us-east-1"
 CLOSE_PATIENCE_SECONDS = 3.0
 
 TOOL_FAILURE_MESSAGE = "Something went wrong at the front desk. Please try again."
+
+
+def check_credentials() -> None:
+    missing = [
+        name for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY") if not os.environ.get(name)
+    ]
+    if missing:
+        raise StartupError(
+            f"Bedrock needs {', '.join(missing)} in the environment "
+            "(AWS_SESSION_TOKEN is also needed for temporary credentials). "
+            "EnvironmentCredentialsResolver ignores profiles, SSO and the boto3 default chain."
+        )
 
 
 class AssistantSession:
@@ -44,9 +56,11 @@ class AssistantSession:
       - session lost:  the connection ended without us closing it
 
     Usage:
-        async with AssistantSession(persona, tool_processor, assistant_audio_queue) as session:
-            session.when_caller_interrupts(conversation.register_interruption)
-            session.when_session_ends(conversation.register_session_ended)
+        session = AssistantSession(persona, tool_processor, assistant_audio_queue)
+        session.when_caller_interrupts(conversation.register_interruption)
+        session.when_session_ends(conversation.register_session_ended)
+        async with session:
+            await conversation.start_conversation()
     """
 
     def __init__(
@@ -56,12 +70,14 @@ class AssistantSession:
         assistant_audio_queue: asyncio.Queue[bytes],
         model_id: str = DEFAULT_MODEL_ID,
         region: str = DEFAULT_REGION,
+        show_transcript: bool = False,
     ):
         self.persona = persona
         self.tool_processor = tool_processor
         self.assistant_audio_queue = assistant_audio_queue  # unbounded, so put_nowait never blocks
         self.model_id = model_id
         self.region = region
+        self.show_transcript = show_transcript
 
         self.prompt_name = str(uuid.uuid4())
         self.instructions_content_name = str(uuid.uuid4())
@@ -82,6 +98,7 @@ class AssistantSession:
 
         self._on_caller_interrupted: Callable[[], None] = lambda: None
         self._on_session_ended: Callable[[], None] = lambda: None
+        self._deliver_one_at_a_time = asyncio.Lock()
 
         self._reactions = {
             "contentStart": self._on_content_start,
@@ -115,6 +132,7 @@ class AssistantSession:
     # ------------------------------------------------------------------
 
     async def open(self):
+        check_credentials()
         await self._open_stream()
         self.is_open = True  # before sending, so close() runs its full path
 
@@ -124,9 +142,12 @@ class AssistantSession:
             if not self.is_open:
                 raise ConnectionError("The assistant session dropped while opening")
             self.listening_task = asyncio.create_task(self._listen_to_assistant())
-        except Exception:
+        except BaseException:
             logger.exception("Failed to open the assistant session")
-            await self.close()  # __aexit__ never runs when __aenter__ raises
+            try:
+                await self.close()  # __aexit__ never runs when __aenter__ raises
+            except Exception:
+                logger.exception("Failed to close the assistant session after opening failed")
             raise
 
         logger.debug("Assistant session open")
@@ -203,7 +224,8 @@ class AssistantSession:
     @clock
     async def start_hearing_caller(self):
         await self._send(events.audio_content_start(self.prompt_name, self.caller_audio_content_name))
-        self.is_hearing_caller = True
+        if self.is_open:
+            self.is_hearing_caller = True
 
     async def hear(self, caller_audio: bytes):
         """Send one buffer of caller audio to the assistant."""
@@ -226,10 +248,9 @@ class AssistantSession:
 
     async def _listen_to_assistant(self):
         try:
-            output = await self.stream.await_output()   # once, then keep the receiver
+            output = await self.stream.await_output()
             receiver = output[1]
-
-            while self.is_open:
+            while True:
                 message = await receiver.receive()
                 if message is None:
                     break
@@ -238,7 +259,10 @@ class AssistantSession:
         except StopAsyncIteration:
             logger.debug("The assistant ended the stream")
         except Exception:
-            logger.exception("Lost the assistant's stream")
+            if self.is_closing:
+                logger.debug("Stream ended with an error while closing", exc_info=True)
+            else:
+                logger.exception("Lost the assistant's stream")
         finally:
             self._lose_session()
 
@@ -270,6 +294,8 @@ class AssistantSession:
             self._on_caller_interrupted()
             return
 
+        if not self.show_transcript:
+            return
         if self.current_speaker_role == events.ASSISTANT and self.current_content_is_speculative:
             print(f"Assistant: {text}")
         elif self.current_speaker_role == events.USER:
@@ -299,6 +325,9 @@ class AssistantSession:
 
     def _start_tool_call(self, tool_use: dict):
         """Carry the tool call out in the background so the assistant can keep talking."""
+        if self.is_closing:
+            logger.debug("Ignoring a tool call that arrived while closing")
+            return
         tool_call = asyncio.create_task(self._carry_out_tool_call(tool_use))
         self.tool_calls_in_progress.add(tool_call)
         tool_call.add_done_callback(self._tool_call_finished)
@@ -309,7 +338,11 @@ class AssistantSession:
             logger.error("Tool call crashed", exc_info=tool_call.exception())
 
     async def _carry_out_tool_call(self, tool_use: dict):
-        tool_name, tool_use_id = tool_use["toolName"], tool_use["toolUseId"]
+        tool_name = tool_use.get("toolName", "unknown")
+        tool_use_id = tool_use.get("toolUseId")
+        if tool_use_id is None:
+            logger.error("Tool call without a toolUseId, cannot answer it")
+            return
         try:
             result = await self.tool_processor.process_tool_async(tool_name, tool_use)
         except Exception:
@@ -326,10 +359,11 @@ class AssistantSession:
         logger.debug(f"Tool call complete: {tool_name}")
 
     async def _deliver_tool_result(self, tool_use_id: str, result: dict):
-        content_name = str(uuid.uuid4())
-        await self._send(events.tool_content_start(self.prompt_name, content_name, tool_use_id))
-        await self._send(events.tool_result(self.prompt_name, content_name, result))
-        await self._send(events.content_end(self.prompt_name, content_name))
+        async with self._deliver_one_at_a_time:
+            content_name = str(uuid.uuid4())
+            await self._send(events.tool_content_start(self.prompt_name, content_name, tool_use_id))
+            await self._send(events.tool_result(self.prompt_name, content_name, result))
+            await self._send(events.content_end(self.prompt_name, content_name))
 
     async def _stop_tool_calls(self):
         tool_calls = list(self.tool_calls_in_progress)

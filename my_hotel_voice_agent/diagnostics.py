@@ -8,7 +8,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_LOG_FORMAT = "%(levelname)s  %(message)s"
 
 
-def setup_logging(level: int = logging.DEBUG, fmt: str = DEFAULT_LOG_FORMAT) -> None:
+def setup_logging(level: int = logging.INFO, fmt: str = DEFAULT_LOG_FORMAT) -> None:
     logging.basicConfig(level=level, format=fmt)
 
 

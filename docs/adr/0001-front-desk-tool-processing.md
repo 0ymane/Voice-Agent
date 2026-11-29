@@ -13,7 +13,7 @@ Split tool handling into four focused modules and inject every dependency:
 - `tool_processor.py`: `ToolProcessor` is the adapter from Nova Sonic tool calls to `FrontDesk` services.
 - `hotel_persona.py`: the hotel instructions and tool schemas live beside the handlers that implement them.
 
-`main.py` is the composition root: it builds the DynamoDB tables, books, `FrontDesk`, `ToolProcessor` and persona, then passes them into the session. Nothing in `front_desk/` creates an AWS client.
+`main.py` is the composition root: it builds the DynamoDB tables, books, `FrontDesk`, `ToolProcessor` and persona, then passes them into the session. Nothing in `front_desk/` creates an AWS client. `ToolProcessor` serializes tool calls per conversation with an `asyncio.Lock` before offloading each one to a worker thread, because verification state and boto3 `Table` objects are shared within a conversation.
 
 ## Context
 
@@ -29,6 +29,7 @@ The replacement makes these choices:
 - **Identity gate:** `FrontDesk.verify_guest()` requires both `guestName` and `dateOfBirth`. Unknown guests and wrong birth dates produce the same message, `I couldn't verify that guest.`, so the caller cannot enumerate guests. Three failures lock the session (`MAX_FAILED_VERIFICATIONS = 3`).
 - **Per-session state:** one `FrontDesk` instance serves one conversation and stores `verified_guest_name`. Downstream tools call `verified_guest()` instead of trusting a name in the tool payload. A `threading.Lock` protects the verification counters because tools run in worker threads.
 - **Indexed reads:** `GuestBook.find_guest()` uses `get_item`; `ReservationBook.reservations_of()` queries the `guest-name-index` GSI by `Key("guestName").eq(...)`, following `LastEvaluatedKey` until pagination ends.
+- **Startup validation:** `main.py` calls `load()` on both DynamoDB tables before serving a call, so a wrong name or missing `DescribeTable` permission fails immediately instead of during the guest's first tool call.
 - **Atomic ownership guard:** `ReservationBook.amend()` updates with `ConditionExpression="guestName = :guest_name"` and `ReturnValues="ALL_NEW"`. A reservation belonging to another guest fails in the write itself, so there is no check-then-update race. `ConditionalCheckFailedException` becomes `None`, which `FrontDesk` turns into the same safe message as a failed identity check.
 - **Sanitised failures:** `ToolRequestError` carries messages that are safe to speak. Unexpected exceptions are logged with an opaque eight-character reference and replaced with a generic message.
 - **Async offloading:** `ToolProcessor.process_tool_async()` uses `await asyncio.to_thread(...)` so synchronous `boto3` calls do not block the event loop.

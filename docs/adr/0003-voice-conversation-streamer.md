@@ -22,7 +22,7 @@ The replacement makes these choices:
 - **Nova Sonic as interruption source:** `AssistantSession` parses `{"interrupted": true}` with `events.is_interruption_signal()` and calls the registered callback. `register_interruption()` only sets state; `fall_silent()` drains unplayed assistant audio and resets speaking/interruption flags. There is no `barge_in` flag and no duplicate event handler.
 - **Optional local heuristic:** `LocalLoudnessInterruption` is disabled by default. It counts consecutive loud buffers while the assistant is speaking and can produce false positives from speaker bleed, so it is intended for headsets or echo-cancelled setups only.
 - **Device lifecycle:** `release_audio_devices()` stops and closes the two streams and resets them to `None`; the shared `PyAudio` engine is terminated only by `main.py` at application shutdown.
-- **End conditions:** the conversation ends when the caller presses Enter or when the session-end callback sets `session_ended`.
+- **End conditions:** `conversation_over` is an `asyncio.Event` set either by the session-end callback or by a daemon thread after `input()` returns. The blocked `input()` cannot be cancelled, so it must not run in the default executor, which `asyncio.run` waits for at exit.
 
 ## Consequences
 
