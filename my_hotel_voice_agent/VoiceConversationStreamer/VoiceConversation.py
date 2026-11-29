@@ -57,7 +57,7 @@ class VoiceConversation:
         caller_audio_queue: asyncio.Queue[bytes],
         assistant_audio_queue: asyncio.Queue[bytes],
         audio_engine: pyaudio.PyAudio,
-        local_interruption_heuristic: LocalLoudnessInterruptionHeuristic | None = None,
+        local_interruption_heuristic: LocalLoudnessInterruption | None = None,
     ):
         self.assistant_session = assistant_session
         self.caller_audio_queue = caller_audio_queue
